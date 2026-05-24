@@ -1,0 +1,662 @@
+#!/usr/bin/env bash
+# mp3_to_m4b.sh — Combine all MP3s in a directory into a single M4B audiobook
+# Dependencies: ffmpeg, ffprobe  (apt install ffmpeg)
+#
+# Usage:
+#   ./mp3_to_m4b.sh [OPTIONS] [INPUT_DIR] [OUTPUT_FILE]
+#
+# Options:
+#   -d / --debug      Verbose per-file timing and intermediate data
+#   --fix-inplace     Repair malformed MP3s by overwriting the originals.
+#                     Default: repaired copies go to a temp dir; originals
+#                     are left untouched and the temp dir is deleted on exit.
+#   --stream-copy     Skip re-encoding; mux audio as-is into the container.
+#                     Only works for AAC sources — MP3 is rejected by the
+#                     M4B (ipod) muxer.
+#   INPUT_DIR         Directory containing .mp3 files (default: current dir)
+#   OUTPUT_FILE       Path for the .m4b output
+#                     (default: <INPUT_DIR_NAME>.m4b next to INPUT_DIR)
+
+set -euo pipefail
+
+# ─── Colour helpers ──────────────────────────────────────────────────────────
+RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
+CYAN='\033[0;36m'; DIM='\033[2m'; BOLD='\033[1m'; RESET='\033[0m'
+
+info()    { echo -e "${CYAN}[info]${RESET}  $*"; }
+success() { echo -e "${GREEN}[ok]${RESET}    $*"; }
+warn()    { echo -e "${YELLOW}[warn]${RESET}  $*"; }
+die()     { echo -e "${RED}[error]${RESET} $*" >&2; exit 1; }
+
+# ─── Flags ───────────────────────────────────────────────────────────────────
+DEBUG=0
+STREAM_COPY=0
+FIX_INPLACE=0
+
+dbg() {
+  [[ $DEBUG -eq 0 ]] && return 0
+  local label="$1"; shift
+  if [[ $# -gt 0 ]]; then
+    echo -e "${DIM}[dbg]   ${label}: $*${RESET}" >&2
+  else
+    echo -e "${DIM}[dbg]   ${label}${RESET}" >&2
+  fi
+}
+
+dbg_time() {
+  [[ $DEBUG -eq 0 ]] && return 0
+  local label="$1" start_ns="$2"
+  local end_ns elapsed_ms
+  end_ns=$(date +%s%N)
+  elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+  echo -e "${DIM}[dbg]   ↳ ${label} took ${elapsed_ms} ms${RESET}" >&2
+}
+
+# ─── Argument parsing ─────────────────────────────────────────────────────────
+POS_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    -d|--debug)     DEBUG=1 ;;
+    --stream-copy)  STREAM_COPY=1 ;;
+    --fix-inplace)  FIX_INPLACE=1 ;;
+    *)              POS_ARGS+=("$arg") ;;
+  esac
+done
+set -- "${POS_ARGS[@]+"${POS_ARGS[@]}"}"
+
+[[ $DEBUG -eq 1 ]]       && info "Debug mode ON"
+[[ $FIX_INPLACE -eq 1 ]] && warn "--fix-inplace: malformed MP3s will be overwritten"
+if [[ $STREAM_COPY -eq 1 ]]; then
+  warn "Stream-copy mode: only works if sources are already AAC — MP3 sources will fail."
+else
+  info "Re-encode mode → AAC (use --stream-copy only for AAC sources)"
+fi
+
+# ─── Dependency check ────────────────────────────────────────────────────────
+for cmd in ffmpeg ffprobe python3; do
+  command -v "$cmd" &>/dev/null \
+    || die "'$cmd' not found. Install with: sudo apt install ffmpeg python3"
+done
+dbg "ffmpeg"  "$(ffmpeg  -version 2>&1 | head -1)"
+dbg "ffprobe" "$(ffprobe -version 2>&1 | head -1)"
+dbg "python3" "$(python3 --version 2>&1)"
+
+# ─── Arguments ───────────────────────────────────────────────────────────────
+INPUT_DIR="${1:-.}"
+INPUT_DIR="$(realpath "$INPUT_DIR")"
+[[ -d "$INPUT_DIR" ]] || die "Input directory not found: $INPUT_DIR"
+
+# OUTPUT_FILE is intentionally deferred: when the user does NOT pass one,
+# we derive a default from resolved metadata (composer/author − album/title)
+# after the metadata-resolution phase. Computing it up front would force the
+# default to the bare directory name, which is rarely what's wanted.
+OUTPUT_FILE="${2:-}"
+dbg "INPUT_DIR"   "$INPUT_DIR"
+dbg "OUTPUT_FILE" "${OUTPUT_FILE:-<auto, from metadata>}"
+
+# ─── Unified cleanup trap ─────────────────────────────────────────────────────
+# All temp resources are declared here so the trap sees them regardless of
+# where the script exits.
+PY_PARSE_SCRIPT=""
+CHAPTER_FILE=""
+CONCAT_LIST=""
+META_FILE=""
+REPAIR_DIR=""       # non-empty only when temp repair copies were created
+EXTRACTED_COVER=""  # set only when we extract an embedded cover from an MP3
+
+cleanup() {
+  [[ -f "${PY_PARSE_SCRIPT:-}" ]] && rm -f  "$PY_PARSE_SCRIPT"
+  [[ -f "${CHAPTER_FILE:-}"    ]] && rm -f  "$CHAPTER_FILE"
+  [[ -f "${CONCAT_LIST:-}"     ]] && rm -f  "$CONCAT_LIST"
+  [[ -f "${META_FILE:-}"       ]] && rm -f  "$META_FILE"
+  [[ -f "${EXTRACTED_COVER:-}" ]] && rm -f  "$EXTRACTED_COVER"
+  [[ -d "${REPAIR_DIR:-}"      ]] && rm -rf "$REPAIR_DIR"
+  return 0   # never let a falsy [[ test become the script's exit code
+}
+trap cleanup EXIT
+
+# ─── Collect MP3 files (natural sort) ────────────────────────────────────────
+mapfile -d '' MP3_FILES < <(find "$INPUT_DIR" -maxdepth 1 -iname '*.mp3' -print0 | sort -z)
+[[ ${#MP3_FILES[@]} -gt 0 ]] || die "No .mp3 files found in: $INPUT_DIR"
+
+info "Found ${#MP3_FILES[@]} MP3 file(s) in: $INPUT_DIR"
+if [[ $DEBUG -eq 1 ]]; then
+  for f in "${MP3_FILES[@]}"; do dbg "  file" "$(basename "$f")"; done
+fi
+
+# ─── Metadata scan + corruption check (single ffprobe pass per file) ─────────
+# We run ffprobe with -v warning so that diagnostic messages (including the
+# "invalid concatenated file" message emitted by the mp3 demuxer) appear on
+# stderr while the JSON goes to stdout.  We capture both in one call by
+# redirecting stderr to a small per-file temp file.
+#
+# Files that trigger concatenation warnings are queued for repair; all others
+# proceed as-is.  Duration values for queued files are intentionally left as
+# the (potentially inaccurate, bitrate-estimated) ffprobe value — they are
+# re-read from the repaired file in the repair phase below.
+
+info "Reading metadata and checking for corruption…"
+TOTAL_META_START=$(date +%s%N)
+
+declare -A TAG_CACHE        # TAG_CACHE["$idx:tagname"] = value
+declare -a DURATION_MS      # DURATION_MS[$idx]         = milliseconds
+declare -a NEEDS_REPAIR     # NEEDS_REPAIR[$idx]=1 when file is flagged
+
+_INSPECT_TAGS=(artist album_artist album date genre comment composer title)
+
+PY_PARSE_SCRIPT="$(mktemp --suffix=.py)"
+cat > "$PY_PARSE_SCRIPT" << 'PYEOF'
+import sys, json
+
+tags_wanted = sys.argv[1].lower().split()
+raw = sys.stdin.read().strip()
+if not raw:
+    print("dur\t0")
+    for t in tags_wanted:
+        print(f"{t}\t")
+    sys.exit(0)
+
+data = json.loads(raw)
+fmt  = data.get("format", {})
+tags = fmt.get("tags", {})
+dur  = fmt.get("duration", "0")
+norm = {k.lower(): v.strip() for k, v in tags.items()}
+
+print(f"dur\t{dur}")
+for t in tags_wanted:
+    print(f"{t}\t{norm.get(t, '')}")
+PYEOF
+
+_PROBE_ERR="$(mktemp)"   # reused each iteration, never accumulates
+
+for idx in "${!MP3_FILES[@]}"; do
+  f="${MP3_FILES[$idx]}"
+  NEEDS_REPAIR[$idx]=0
+  FILE_START=$(date +%s%N)
+  dbg "scanning" "$(basename "$f")"
+
+  # Capture JSON (stdout) and warnings (stderr) in one ffprobe call.
+  RAW_JSON=$(ffprobe -v warning \
+    -print_format json \
+    -show_entries format=duration:format_tags \
+    "$f" 2>"$_PROBE_ERR") || {
+      warn "ffprobe failed on: $(basename "$f") — skipping metadata"
+      RAW_JSON='{}'
+    }
+
+  dbg_time "  ffprobe" "$FILE_START"
+  dbg "  ffprobe JSON bytes" "${#RAW_JSON}"
+
+  # Check stderr for concatenation / bitrate-duration warnings.
+  # These indicate the file is a byte-level join of multiple MP3s.
+  if grep -qiE "concatenated|bitrate for duration" "$_PROBE_ERR" 2>/dev/null; then
+    NEEDS_REPAIR[$idx]=1
+    warn "Needs repair: $(basename "$f")"
+    if [[ $DEBUG -eq 1 ]]; then
+      dbg "  ffprobe warnings" "$(cat "$_PROBE_ERR")"
+    fi
+  else
+    : > "$_PROBE_ERR"   # truncate for next iteration
+  fi
+
+  PARSE_START=$(date +%s%N)
+  PARSED=$(echo "$RAW_JSON" | python3 "$PY_PARSE_SCRIPT" "${_INSPECT_TAGS[*]}") || {
+    warn "python3 parse failed for: $(basename "$f")"
+    PARSED=""
+  }
+  dbg_time "  python3 parse" "$PARSE_START"
+
+  while IFS=$'\t' read -r key val; do
+    [[ -z "$key" ]] && continue
+    if [[ "$key" == "dur" ]]; then
+      DURATION_MS[$idx]=$(python3 -c "print(int(float('${val:-0}') * 1000))")
+      dbg "  duration_ms" "${DURATION_MS[$idx]}"
+    else
+      TAG_CACHE["${idx}:${key}"]="$val"
+      [[ -n "$val" ]] && dbg "  tag[$key]" "$val"
+    fi
+  done <<< "$PARSED"
+
+  dbg_time "file total" "$FILE_START"
+done
+
+rm -f "$_PROBE_ERR"
+dbg_time "metadata+check scan total" "$TOTAL_META_START"
+
+# ─── Repair phase ─────────────────────────────────────────────────────────────
+# For each flagged file, decode and re-encode via ffmpeg.  A stream-copy
+# (-c:a copy) would carry corrupt frames verbatim into the repaired file;
+# the main encode would then fail decoding them.  A full decode discards
+# bad frames and produces clean audio.
+#
+# After repair we re-read the duration, because the original ffprobe value was
+# "estimated from bitrate" (inaccurate) and wrong chapter timestamps would result.
+#
+# --fix-inplace: write to a sibling temp file, then atomically replace the
+#   original with mv.  MP3_FILES[$idx] is not changed.
+# default:       write repaired copies to a temp dir.  MP3_FILES[$idx] is
+#   updated to point to the copy so all subsequent steps use the clean file.
+#   The temp dir is deleted by the EXIT trap.
+
+REPAIR_COUNT=0
+
+# Count how many files need repair before starting
+FLAGGED=0
+for idx in "${!MP3_FILES[@]}"; do
+  [[ "${NEEDS_REPAIR[$idx]}" -eq 1 ]] && FLAGGED=$(( FLAGGED + 1 ))
+done
+
+if [[ $FLAGGED -gt 0 ]]; then
+  info "Repairing $FLAGGED corrupted file(s)…"
+  REPAIR_START=$(date +%s%N)
+
+  for idx in "${!MP3_FILES[@]}"; do
+    [[ "${NEEDS_REPAIR[$idx]}" -eq 0 ]] && continue
+
+    f="${MP3_FILES[$idx]}"
+    FILE_START=$(date +%s%N)
+
+    # Use a unique path that does NOT pre-exist, so ffmpeg never prompts to
+    # overwrite. -y is set anyway as belt-and-suspenders. We deliberately let
+    # ffmpeg stderr land in a log file (not /dev/null) so a future failure
+    # leaves a breadcrumb; nothing in the repair path is allowed to consume
+    # stdin (-nostdin) since this script is interactive.
+    if [[ $FIX_INPLACE -eq 1 ]]; then
+      TMP_INPLACE="${f%.*}.repair-$$-${idx}.mp3"
+      FFMPEG_LOG="$(mktemp)"
+      if ffmpeg -nostdin -y -v warning -i "$f" \
+           -c:a libmp3lame -q:a 2 "$TMP_INPLACE" 2>"$FFMPEG_LOG" \
+         && [[ -s "$TMP_INPLACE" ]]; then
+        mv "$TMP_INPLACE" "$f"
+        rm -f "$FFMPEG_LOG"
+        success "Repaired in-place: $(basename "$f")"
+      else
+        rm -f "$TMP_INPLACE"
+        warn "Repair failed for: $(basename "$f") — original untouched"
+        [[ $DEBUG -eq 1 ]] && dbg "  ffmpeg stderr" "$(cat "$FFMPEG_LOG")"
+        rm -f "$FFMPEG_LOG"
+        continue
+      fi
+      REPAIRED="$f"
+    else
+      # Lazy-create repair dir on first use.
+      if [[ -z "$REPAIR_DIR" ]]; then
+        REPAIR_DIR="$(mktemp -d --suffix=_mp3repair)"
+        dbg "repair dir" "$REPAIR_DIR"
+      fi
+      REPAIRED="$REPAIR_DIR/$(basename "$f")"
+      FFMPEG_LOG="$(mktemp)"
+      if ffmpeg -nostdin -y -v warning -i "$f" \
+           -c:a libmp3lame -q:a 2 "$REPAIRED" 2>"$FFMPEG_LOG" \
+         && [[ -s "$REPAIRED" ]]; then
+        MP3_FILES[$idx]="$REPAIRED"   # downstream steps use repaired copy
+        rm -f "$FFMPEG_LOG"
+        success "Repaired copy: $(basename "$f")"
+      else
+        rm -f "$REPAIRED"
+        warn "Repair failed for: $(basename "$f") — using original"
+        [[ $DEBUG -eq 1 ]] && dbg "  ffmpeg stderr" "$(cat "$FFMPEG_LOG")"
+        rm -f "$FFMPEG_LOG"
+        continue
+      fi
+    fi
+
+    # Re-read duration from the repaired file (path differs per branch).
+    NEW_DUR=$(ffprobe -v quiet -print_format json -show_entries format=duration \
+      "$REPAIRED" 2>/dev/null \
+      | python3 -c "import sys,json; print(json.load(sys.stdin)['format']['duration'])" \
+      2>/dev/null || echo "0")
+    DURATION_MS[$idx]=$(python3 -c "print(int(float('${NEW_DUR:-0}') * 1000))")
+
+    dbg "  corrected duration_ms" "${DURATION_MS[$idx]}"
+    dbg_time "  repair $(basename "$f")" "$FILE_START"
+    REPAIR_COUNT=$(( REPAIR_COUNT + 1 ))
+  done
+
+  dbg_time "repair phase total" "$REPAIR_START"
+
+  if [[ $FIX_INPLACE -eq 1 ]]; then
+    success "$REPAIR_COUNT/$FLAGGED file(s) repaired in-place"
+  else
+    success "$REPAIR_COUNT/$FLAGGED file(s) repaired → $REPAIR_DIR"
+    info "(Temp copies are deleted on exit. Re-run with --fix-inplace to overwrite originals.)"
+  fi
+else
+  success "All ${#MP3_FILES[@]} file(s) clean — no repair needed"
+fi
+
+# ─── Helper: unique values for a tag across all files ────────────────────────
+collect_cached_values() {
+  local tag="${1,,}"
+  local -a seen=()
+  for idx in "${!MP3_FILES[@]}"; do
+    local v="${TAG_CACHE["${idx}:${tag}"]:-}"
+    if [[ -n "$v" ]]; then
+      local already=0
+      for s in "${seen[@]+"${seen[@]}"}"; do [[ "$s" == "$v" ]] && already=1 && break; done
+      [[ $already -eq 0 ]] && seen+=("$v")
+    fi
+  done
+  for s in "${seen[@]+"${seen[@]}"}"; do printf '%s\0' "$s"; done
+}
+
+# ─── Filename sanitiser ──────────────────────────────────────────────────────
+# Replaces characters that are either path separators or known to upset
+# macOS Finder / cross-platform tooling. Whitespace and dot trimming are
+# left to the metadata source — the Python parser already stripped values.
+sanitize_filename() {
+  local s="$1"
+  s="${s//\//-}"     # / is a path separator
+  s="${s//:/-}"      # : trips up Finder and old HFS+
+  s="${s//$'\n'/ }"  # collapse stray newlines
+  s="${s//$'\r'/ }"
+  printf '%s' "$s"
+}
+
+# ─── ffmetadata escaping ──────────────────────────────────────────────────────
+# The ffmetadata format requires backslash-escaping of:  =  ;  #  \
+# Newlines and carriage returns are collapsed to a space.
+ffmeta_escape() {
+  local v="$1"
+  v="${v//\\/\\\\}"    # \ → \\  (must be first)
+  v="${v//=/\\=}"      # = → \=
+  v="${v//;/\\;}"      # ; → \;
+  v="${v//#/\\#}"      # # → \#
+  v="${v//$'\n'/ }"    # newline → space
+  v="${v//$'\r'/ }"    # CR      → space
+  printf '%s' "$v"
+}
+
+# Multi-line variant for fields that benefit from preserving line breaks
+# (e.g. a long description). ffmetadata uses a trailing backslash to
+# continue a value onto the next physical line.
+ffmeta_escape_multiline() {
+  local v="$1"
+  v="${v//\\/\\\\}"
+  v="${v//=/\\=}"
+  v="${v//;/\\;}"
+  v="${v//#/\\#}"
+  v="${v//$'\r'/}"            # drop CR
+  v="${v//$'\n'/\\$'\n'}"     # newline → "\<newline>" (line continuation)
+  printf '%s' "$v"
+}
+
+# ─── Interactive picker ───────────────────────────────────────────────────────
+pick_value() {
+  local tag_label="$1"; shift
+  local -a options=("$@")
+
+  if [[ ${#options[@]} -eq 0 ]]; then echo ""; return; fi
+  if [[ ${#options[@]} -eq 1 ]]; then echo "${options[0]}"; return; fi
+
+  echo -e "\n${BOLD}Multiple values found for '${tag_label}':${RESET}" >&2
+  local i=1
+  for opt in "${options[@]}"; do
+    echo -e "  ${YELLOW}[$i]${RESET} $opt" >&2
+    (( i++ ))
+  done
+  echo -e "  ${YELLOW}[0]${RESET} Enter a custom value" >&2
+  echo -e "  ${YELLOW}[s]${RESET} Leave this tag empty / skip" >&2
+
+  while true; do
+    read -rp "$(echo -e "${CYAN}Your choice for '${tag_label}':${RESET} ")" choice
+    if   [[ "$choice" =~ ^[sS]$ ]]; then
+      echo ""; return
+    elif [[ "$choice" == "0" ]]; then
+      read -rp "$(echo -e "${CYAN}Enter custom value:${RESET} ")" custom
+      echo "$custom"; return
+    elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#options[@]} )); then
+      echo "${options[$((choice-1))]}"; return
+    else
+      warn "Please enter a number between 0 and ${#options[@]}, or 's' to skip."
+    fi
+  done
+}
+
+# ─── Resolve metadata ────────────────────────────────────────────────────────
+declare -A RESOLVED_TAGS
+
+for tag in artist album_artist album date genre comment composer; do
+  mapfile -d '' vals < <(collect_cached_values "$tag")
+  RESOLVED_TAGS[$tag]="$(pick_value "$tag" "${vals[@]+"${vals[@]}"}")"
+  dbg "resolved[$tag]" "${RESOLVED_TAGS[$tag]:-<empty>}"
+done
+
+if [[ -z "${RESOLVED_TAGS[album]:-}" ]]; then
+  mapfile -d '' title_vals < <(collect_cached_values "title")
+  RESOLVED_TAGS[title]="$(pick_value "title (output book title)" "${title_vals[@]+"${title_vals[@]}"}")"
+else
+  RESOLVED_TAGS[title]="${RESOLVED_TAGS[album]}"
+fi
+dbg "resolved[title]" "${RESOLVED_TAGS[title]:-<empty>}"
+
+echo ""
+info "Resolved metadata:"
+for tag in title artist album_artist album date genre comment composer; do
+  val="${RESOLVED_TAGS[$tag]:-}"
+  [[ -n "$val" ]] && echo -e "  ${BOLD}$tag${RESET}: $val"
+done
+echo ""
+
+# ─── Derive default OUTPUT_FILE from resolved metadata (if not provided) ─────
+# Pattern: "<author> - <title>.m4b" next to INPUT_DIR.
+#   author:  composer  > album_artist > artist  (audiobooks tag the author
+#            in `composer`; the narrator usually goes in album_artist/artist)
+#   title:   album     > title        > basename(INPUT_DIR)
+# If we have no author candidate at all, fall back to "<title>.m4b".
+if [[ -z "$OUTPUT_FILE" ]]; then
+  AUTHOR="${RESOLVED_TAGS[composer]:-}"
+  [[ -z "$AUTHOR" ]] && AUTHOR="${RESOLVED_TAGS[album_artist]:-}"
+  [[ -z "$AUTHOR" ]] && AUTHOR="${RESOLVED_TAGS[artist]:-}"
+
+  TITLE="${RESOLVED_TAGS[album]:-}"
+  [[ -z "$TITLE" ]] && TITLE="${RESOLVED_TAGS[title]:-}"
+  [[ -z "$TITLE" ]] && TITLE="$(basename "$INPUT_DIR")"
+
+  if [[ -n "$AUTHOR" ]]; then
+    AUTO_NAME="$(sanitize_filename "$AUTHOR") - $(sanitize_filename "$TITLE").m4b"
+  else
+    AUTO_NAME="$(sanitize_filename "$TITLE").m4b"
+  fi
+  OUTPUT_FILE="$(dirname "$INPUT_DIR")/$AUTO_NAME"
+  info "Output path (auto): $OUTPUT_FILE"
+  echo ""
+fi
+
+# ─── Cover art discovery ─────────────────────────────────────────────────────
+# Preference order:
+#   1. A loose image file in INPUT_DIR (cover/folder/front/album .jpg/.png).
+#   2. The cover image embedded as an attached_pic stream in the first MP3.
+# Otherwise: no cover (output stays audio-only).
+COVER_FILE=""
+for base in cover Cover COVER folder Folder front Front album Album; do
+  for ext in jpg jpeg png JPG JPEG PNG; do
+    cand="$INPUT_DIR/$base.$ext"
+    if [[ -f "$cand" ]]; then
+      COVER_FILE="$cand"
+      break 2
+    fi
+  done
+done
+
+if [[ -n "$COVER_FILE" ]]; then
+  info "Using cover image: $(basename "$COVER_FILE")"
+else
+  # Probe the first source MP3 for an embedded attached_pic stream and
+  # extract it as-is (no re-encoding).
+  first_mp3="${MP3_FILES[0]}"
+  pic_codec=$(ffprobe -v quiet -select_streams v:0 \
+    -show_entries stream=codec_name -of csv=p=0 "$first_mp3" 2>/dev/null || true)
+  if [[ -n "$pic_codec" ]]; then
+    case "$pic_codec" in
+      mjpeg|png) cover_ext="${pic_codec/mjpeg/jpg}" ;;
+      *)         cover_ext="" ;;
+    esac
+    if [[ -n "$cover_ext" ]]; then
+      EXTRACTED_COVER="$(mktemp --suffix=".$cover_ext")"
+      if ffmpeg -nostdin -y -v error -i "$first_mp3" \
+           -an -map 0:v:0 -c:v copy "$EXTRACTED_COVER" 2>/dev/null \
+         && [[ -s "$EXTRACTED_COVER" ]]; then
+        COVER_FILE="$EXTRACTED_COVER"
+        info "Using embedded cover from: $(basename "$first_mp3")"
+      else
+        rm -f "$EXTRACTED_COVER"
+        EXTRACTED_COVER=""
+      fi
+    fi
+  fi
+fi
+dbg "cover file" "${COVER_FILE:-<none>}"
+
+# ─── description.txt → description metadata ──────────────────────────────────
+DESCRIPTION=""
+if [[ -f "$INPUT_DIR/description.txt" ]]; then
+  DESCRIPTION="$(< "$INPUT_DIR/description.txt")"
+  info "Using description.txt ($(wc -c < "$INPUT_DIR/description.txt" | tr -d ' ') bytes)"
+fi
+dbg "description bytes" "${#DESCRIPTION}"
+
+# ─── Build chapter list + concat list ────────────────────────────────────────
+info "Building chapter timestamps…"
+
+CHAPTER_FILE="$(mktemp --suffix=.txt)"
+CONCAT_LIST="$(mktemp --suffix=.txt)"
+CURRENT_MS=0
+
+for idx in "${!MP3_FILES[@]}"; do
+  f="${MP3_FILES[$idx]}"   # may be a repaired copy
+
+  dur_ms="${DURATION_MS[$idx]:-0}"
+  if [[ "$dur_ms" -eq 0 ]]; then
+    warn "Duration is 0 for $(basename "$f") — chapter timestamps may be wrong"
+  fi
+
+  ch_title="${TAG_CACHE["${idx}:title"]:-}"
+  [[ -z "$ch_title" ]] && ch_title="$(basename "${f%.*}")"
+
+  dbg "chapter $((idx+1))" "start=${CURRENT_MS}ms  dur=${dur_ms}ms  title='${ch_title}'"
+
+  {
+    echo "[CHAPTER]"
+    echo "TIMEBASE=1/1000"
+    echo "START=$CURRENT_MS"
+    echo "END=$(( CURRENT_MS + dur_ms - 1 ))"
+    echo "title=$(ffmeta_escape "$ch_title")"
+  } >> "$CHAPTER_FILE"
+
+  printf "file '%s'\n" "${f//\'/\'\\\'\'}" >> "$CONCAT_LIST"
+
+  (( CURRENT_MS += dur_ms ))
+done
+
+if [[ $DEBUG -eq 1 ]]; then
+  dbg "--- concat list ---"
+  cat "$CONCAT_LIST" >&2
+  dbg "--- chapter metadata ---"
+  cat "$CHAPTER_FILE" >&2
+fi
+
+# ─── Build ffmpeg metadata file ───────────────────────────────────────────────
+META_FILE="$(mktemp --suffix=.txt)"
+
+{
+  echo ";FFMETADATA1"
+  [[ -n "${RESOLVED_TAGS[title]:-}"        ]] && echo "title=$(ffmeta_escape "${RESOLVED_TAGS[title]}")"
+  [[ -n "${RESOLVED_TAGS[artist]:-}"       ]] && echo "artist=$(ffmeta_escape "${RESOLVED_TAGS[artist]}")"
+  [[ -n "${RESOLVED_TAGS[album_artist]:-}" ]] && echo "album_artist=$(ffmeta_escape "${RESOLVED_TAGS[album_artist]}")"
+  [[ -n "${RESOLVED_TAGS[album]:-}"        ]] && echo "album=$(ffmeta_escape "${RESOLVED_TAGS[album]}")"
+  [[ -n "${RESOLVED_TAGS[date]:-}"         ]] && echo "date=$(ffmeta_escape "${RESOLVED_TAGS[date]}")"
+  [[ -n "${RESOLVED_TAGS[genre]:-}"        ]] && echo "genre=$(ffmeta_escape "${RESOLVED_TAGS[genre]}")"
+  [[ -n "${RESOLVED_TAGS[comment]:-}"      ]] && echo "comment=$(ffmeta_escape "${RESOLVED_TAGS[comment]}")"
+  [[ -n "${RESOLVED_TAGS[composer]:-}"     ]] && echo "composer=$(ffmeta_escape "${RESOLVED_TAGS[composer]}")"
+  [[ -n "$DESCRIPTION"                     ]] && echo "description=$(ffmeta_escape_multiline "$DESCRIPTION")"
+  echo ""
+  cat "$CHAPTER_FILE"
+} > "$META_FILE"
+
+if [[ $DEBUG -eq 1 ]]; then
+  dbg "--- ffmetadata file ---"
+  cat "$META_FILE" >&2
+  dbg "-----------------------"
+fi
+
+# ─── Encode ───────────────────────────────────────────────────────────────────
+info "Encoding → $OUTPUT_FILE"
+info "This may take a while…"
+ENCODE_START=$(date +%s%N)
+
+# -v warning  shows only warnings/errors (normal mode).
+# -v info     also shows stream/format details (debug mode).
+# -stats      writes the live \r-overwritten progress line directly to the
+#             terminal — no pipe, so \r works and exit code is not swallowed.
+if [[ $DEBUG -eq 1 ]]; then
+  FFMPEG_LOGLEVEL="-v info"
+else
+  FFMPEG_LOGLEVEL="-v warning"
+fi
+
+# The M4B (ipod) muxer requires AAC audio — MP3 stream-copy is rejected at
+# mux time with "codec not currently supported in container". Re-encode to
+# AAC is the correct default. --stream-copy is available for AAC sources.
+if [[ $STREAM_COPY -eq 1 ]]; then
+  AUDIO_FLAGS=(-c:a copy)
+else
+  AUDIO_FLAGS=(-c:a aac -b:a 64k -ar 44100 -ac 2)
+fi
+dbg "audio flags" "${AUDIO_FLAGS[*]}"
+
+# Note: -movflags +faststart is intentionally omitted. It rewrites the entire
+# output a second time to move the moov atom to the front — useless for local
+# audiobook playback and dangerous on large files (needs 2x output size in
+# temp disk space, which can fill the disk).
+# -map 0:a:0  Take only the first audio stream from the concat input. This
+#             implicitly drops any embedded cover-art "video" stream from
+#             the source MP3s — letting it through would make ffmpeg try
+#             to encode the artwork as H.264 (multi-GB garbage output).
+# Cover input (optional): a still image is added as a third input and
+#             mapped as an attached_pic stream. -c:v copy avoids re-encoding;
+#             -disposition:v:0 attached_pic flags it correctly for players.
+COVER_INPUT=()
+COVER_MAP=()
+if [[ -n "$COVER_FILE" ]]; then
+  COVER_INPUT=(-i "$COVER_FILE")
+  COVER_MAP=(-map 2:v:0 -c:v copy -disposition:v:0 attached_pic
+             -metadata:s:v:0 title="Album cover"
+             -metadata:s:v:0 comment="Cover (front)")
+fi
+
+ffmpeg -y \
+  $FFMPEG_LOGLEVEL \
+  -f concat -safe 0 \
+  -fflags +discardcorrupt \
+  -i "$CONCAT_LIST" \
+  -i "$META_FILE" \
+  "${COVER_INPUT[@]}" \
+  -map 0:a:0 \
+  "${COVER_MAP[@]}" \
+  -map_metadata 1 \
+  -map_chapters 1 \
+  "${AUDIO_FLAGS[@]}" \
+  -stats \
+  "$OUTPUT_FILE"
+
+[[ -f "$OUTPUT_FILE" ]] || die "ffmpeg did not produce an output file. Check the log above."
+dbg_time "ffmpeg encode" "$ENCODE_START"
+
+FILE_SIZE=$(du -sh "$OUTPUT_FILE" | cut -f1)
+success "Done! Output: $OUTPUT_FILE ($FILE_SIZE)"
+
+# ─── Chapter summary ──────────────────────────────────────────────────────────
+echo ""
+echo -e "${BOLD}Chapters embedded:${RESET}"
+ffprobe -v quiet -print_format json -show_chapters "$OUTPUT_FILE" 2>/dev/null \
+  | python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for ch in data.get('chapters', []):
+    start = float(ch['start_time'])
+    h,rem = divmod(int(start), 3600)
+    m,s   = divmod(rem, 60)
+    title = ch.get('tags', {}).get('title', '(untitled)')
+    print(f'  {h:02d}:{m:02d}:{s:02d}  {title}')
+"
