@@ -17,8 +17,15 @@ with chapter markers, cover art, and audiobook metadata.
 - `description.txt` in the input directory is embedded as the audiobook
   description, with multi-line escaping handled correctly
 - Detects malformed MP3s (the ffmpeg "invalid concatenated file" warning) and
-  repairs them via re-mux — to a temp dir by default, or in place with
+  repairs them via re-encode — to a temp dir by default, or in place with
   `--fix-inplace`
+- Detects MP3s that ffmpeg misprobes as something else (an ID3v2 payload can
+  out-score the MP3 probe, so the file comes back as raw video with no audio
+  stream and no duration) and fixes them with a lossless `-f mp3 -c copy`
+  remux, since the audio frames themselves are fine
+- Falls back to measuring a file's length by decoding it when ffprobe reports
+  no duration, and never emits a zero-length chapter (the ffmpeg metadata
+  demuxer rejects those and the whole encode dies)
 
 ## Requirements
 
@@ -89,10 +96,10 @@ Cover art is resolved in this order:
 ```
 
 The suite covers the happy path, metadata-mismatch resolution, MP3 repair
-(both copy and in-place modes), cover-art discovery and priority (including
-the sole-image fallback), the `description.txt` feature, default
-output-filename derivation, and argument handling (`--help`, unknown
-options, `--`).
+(both copy and in-place modes), misprobed MP3s and unmeasurable durations,
+cover-art discovery and priority (including the sole-image fallback), the
+`description.txt` feature, default output-filename derivation, and argument
+handling (`--help`, unknown options, `--`).
 
 Each test is capped at `TEST_TIMEOUT` seconds (default 180) so a test that
 blocks fails instead of wedging the run.

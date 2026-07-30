@@ -13,7 +13,10 @@ CYAN='\033[0;36m'; DIM='\033[2m'; BOLD='\033[1m'; RESET='\033[0m'
 
 info()    { echo -e "${CYAN}[info]${RESET}  $*"; }
 success() { echo -e "${GREEN}[ok]${RESET}    $*"; }
-warn()    { echo -e "${YELLOW}[warn]${RESET}  $*"; }
+# warn goes to stderr, like die: pick_value() runs inside a command
+# substitution, so anything a warning writes to stdout would be captured as the
+# chosen metadata value and end up in the audiobook's tags.
+warn()    { echo -e "${YELLOW}[warn]${RESET}  $*" >&2; }
 die()     { echo -e "${RED}[error]${RESET} $*" >&2; exit 1; }
 
 # ─── Usage ───────────────────────────────────────────────────────────────────
@@ -188,10 +191,16 @@ fi
 # stderr while the JSON goes to stdout.  We capture both in one call by
 # redirecting stderr to a small per-file temp file.
 #
-# Files that trigger concatenation warnings are queued for repair; all others
-# proceed as-is.  Duration values for queued files are intentionally left as
-# the (potentially inaccurate, bitrate-estimated) ffprobe value — they are
-# re-read from the repaired file in the repair phase below.
+# The probe deliberately does NOT force -f mp3: it has to see exactly what the
+# concat demuxer will see at encode time. Some MP3s carry an ID3v2 payload that
+# out-scores the MP3 probe (an ID3 COMM frame full of UTF-16 text can be
+# detected as raw VVC/H.26x video), and such a file yields no audio stream and
+# no duration — which later breaks both the chapter timestamps and the concat
+# input. Those files are flagged here and normalised in the repair phase.
+#
+# Files that trigger concatenation warnings are queued for repair as well; all
+# others proceed as-is. Duration values for queued files are re-read from the
+# repaired file in the repair phase below.
 
 info "Reading metadata and checking for corruption…"
 TOTAL_META_START=$(date +%s%N)
@@ -199,8 +208,23 @@ TOTAL_META_START=$(date +%s%N)
 declare -A TAG_CACHE        # TAG_CACHE["$idx:tagname"] = value
 declare -a DURATION_MS      # DURATION_MS[$idx]         = milliseconds
 declare -a NEEDS_REPAIR     # NEEDS_REPAIR[$idx]=1 when file is flagged
+declare -a MISDETECTED      # MISDETECTED[$idx]=1  → container probe failed,
+                            #   audio frames themselves are presumed fine
+declare -a HAS_AUDIO        # HAS_AUDIO[$idx]=1    → probe saw an audio stream
 
 _INSPECT_TAGS=(artist album_artist album date genre comment composer title)
+
+# Seconds (possibly "N/A", empty or garbage) → integer milliseconds, 0 on any
+# unparseable input. Passed as argv, never interpolated into the Python source.
+ms_from_seconds() {
+  python3 -c '
+import sys
+try:
+    print(int(float(sys.argv[1]) * 1000))
+except (IndexError, ValueError):
+    print(0)
+' "${1:-0}"
+}
 
 PY_PARSE_SCRIPT="$(mktemp --suffix=.py)"
 cat > "$PY_PARSE_SCRIPT" << 'PYEOF'
@@ -208,21 +232,33 @@ import sys, json
 
 tags_wanted = sys.argv[1].lower().split()
 raw = sys.stdin.read().strip()
-if not raw:
-    print("dur\t0")
+
+
+def emit(dur, has_audio, norm):
+    print(f"dur\t{dur}")
+    print(f"has_audio\t{int(has_audio)}")
     for t in tags_wanted:
-        print(f"{t}\t")
+        print(f"{t}\t{norm.get(t, '')}")
+
+
+if not raw:
+    emit(0, False, {})
     sys.exit(0)
 
 data = json.loads(raw)
 fmt  = data.get("format", {})
 tags = fmt.get("tags", {})
-dur  = fmt.get("duration", "0")
-norm = {k.lower(): v.strip() for k, v in tags.items()}
 
-print(f"dur\t{dur}")
-for t in tags_wanted:
-    print(f"{t}\t{norm.get(t, '')}")
+# A missing, null or "N/A" duration must come out as 0, not blow up.
+try:
+    dur = float(fmt.get("duration") or 0)
+except (TypeError, ValueError):
+    dur = 0.0
+
+has_audio = any(s.get("codec_type") == "audio" for s in data.get("streams", []))
+norm = {k.lower(): str(v).strip() for k, v in tags.items()}
+
+emit(dur, has_audio, norm)
 PYEOF
 
 _PROBE_ERR="$(mktemp)"   # reused each iteration, never accumulates
@@ -230,13 +266,15 @@ _PROBE_ERR="$(mktemp)"   # reused each iteration, never accumulates
 for idx in "${!MP3_FILES[@]}"; do
   f="${MP3_FILES[$idx]}"
   NEEDS_REPAIR[$idx]=0
+  MISDETECTED[$idx]=0
+  HAS_AUDIO[$idx]=0
   FILE_START=$(date +%s%N)
   dbg "scanning" "$(basename "$f")"
 
   # Capture JSON (stdout) and warnings (stderr) in one ffprobe call.
   RAW_JSON=$(ffprobe -v warning \
     -print_format json \
-    -show_entries format=duration:format_tags \
+    -show_entries format=duration:format_tags:stream=codec_type,codec_name \
     "$f" 2>"$_PROBE_ERR") || {
       warn "ffprobe failed on: $(basename "$f") — skipping metadata"
       RAW_JSON='{}'
@@ -266,14 +304,30 @@ for idx in "${!MP3_FILES[@]}"; do
 
   while IFS=$'\t' read -r key val; do
     [[ -z "$key" ]] && continue
-    if [[ "$key" == "dur" ]]; then
-      DURATION_MS[$idx]=$(python3 -c "print(int(float('${val:-0}') * 1000))")
-      dbg "  duration_ms" "${DURATION_MS[$idx]}"
-    else
-      TAG_CACHE["${idx}:${key}"]="$val"
-      [[ -n "$val" ]] && dbg "  tag[$key]" "$val"
-    fi
+    case "$key" in
+      dur)
+        DURATION_MS[$idx]=$(ms_from_seconds "$val")
+        dbg "  duration_ms" "${DURATION_MS[$idx]}"
+        ;;
+      has_audio)
+        HAS_AUDIO[$idx]="${val:-0}"
+        dbg "  has_audio" "${HAS_AUDIO[$idx]}"
+        ;;
+      *)
+        TAG_CACHE["${idx}:${key}"]="$val"
+        [[ -n "$val" ]] && dbg "  tag[$key]" "$val"
+        ;;
+    esac
   done <<< "$PARSED"
+
+  # No audio stream, or no usable duration: the file did not probe as MP3.
+  # ffmpeg's concat demuxer will make the same mistake at encode time, so this
+  # has to be normalised rather than worked around.
+  if [[ "${HAS_AUDIO[$idx]}" -ne 1 || "${DURATION_MS[$idx]:-0}" -le 0 ]]; then
+    NEEDS_REPAIR[$idx]=1
+    MISDETECTED[$idx]=1
+    warn "Did not probe as MP3 audio: $(basename "$f") — will remux"
+  fi
 
   dbg_time "file total" "$FILE_START"
 done
@@ -282,13 +336,20 @@ rm -f "$_PROBE_ERR"
 dbg_time "metadata+check scan total" "$TOTAL_META_START"
 
 # ─── Repair phase ─────────────────────────────────────────────────────────────
-# For each flagged file, decode and re-encode via ffmpeg.  A stream-copy
-# (-c:a copy) would carry corrupt frames verbatim into the repaired file;
-# the main encode would then fail decoding them.  A full decode discards
-# bad frames and produces clean audio.
+# Two kinds of damage, two treatments — both forcing -f mp3 on the input, since
+# a flagged file is exactly one the probe may refuse to read as MP3:
 #
-# After repair we re-read the duration, because the original ffprobe value was
-# "estimated from bitrate" (inaccurate) and wrong chapter timestamps would result.
+#   corrupt (concatenated / bogus bitrate): decode and re-encode. A stream-copy
+#     would carry corrupt frames verbatim into the repaired file and the main
+#     encode would then fail decoding them; a full decode discards bad frames.
+#   misdetected container (MISDETECTED=1): the MPEG frames are fine, only the
+#     format probe was fooled. A lossless remux (-c copy) rewrites clean
+#     headers in a fraction of a second — re-encoding would throw away quality
+#     for nothing.
+#
+# After either treatment we re-read the duration, because the original ffprobe
+# value was missing or "estimated from bitrate" (inaccurate) and wrong chapter
+# timestamps would result.
 #
 # --fix-inplace: write to a sibling temp file, then atomically replace the
 #   original with mv.  MP3_FILES[$idx] is not changed.
@@ -305,7 +366,7 @@ for idx in "${!MP3_FILES[@]}"; do
 done
 
 if [[ $FLAGGED -gt 0 ]]; then
-  info "Repairing $FLAGGED corrupted file(s)…"
+  info "Fixing $FLAGGED file(s)…"
   REPAIR_START=$(date +%s%N)
 
   for idx in "${!MP3_FILES[@]}"; do
@@ -313,6 +374,15 @@ if [[ $FLAGGED -gt 0 ]]; then
 
     f="${MP3_FILES[$idx]}"
     FILE_START=$(date +%s%N)
+
+    if [[ "${MISDETECTED[$idx]:-0}" -eq 1 ]]; then
+      FIX_ARGS=(-f mp3 -i "$f" -c copy)
+      FIX_VERB="Remuxed"
+    else
+      FIX_ARGS=(-f mp3 -i "$f" -c:a libmp3lame -q:a 2)
+      FIX_VERB="Repaired"
+    fi
+    dbg "  fix args" "${FIX_ARGS[*]}"
 
     # Use a unique path that does NOT pre-exist, so ffmpeg never prompts to
     # overwrite. -y is set anyway as belt-and-suspenders. We deliberately let
@@ -322,15 +392,15 @@ if [[ $FLAGGED -gt 0 ]]; then
     if [[ $FIX_INPLACE -eq 1 ]]; then
       TMP_INPLACE="${f%.*}.repair-$$-${idx}.mp3"
       FFMPEG_LOG="$(mktemp)"
-      if ffmpeg -nostdin -y -v warning -i "$f" \
-           -c:a libmp3lame -q:a 2 "$TMP_INPLACE" 2>"$FFMPEG_LOG" \
+      if ffmpeg -nostdin -y -v warning "${FIX_ARGS[@]}" \
+           "$TMP_INPLACE" 2>"$FFMPEG_LOG" \
          && [[ -s "$TMP_INPLACE" ]]; then
         mv "$TMP_INPLACE" "$f"
         rm -f "$FFMPEG_LOG"
-        success "Repaired in-place: $(basename "$f")"
+        success "$FIX_VERB in-place: $(basename "$f")"
       else
         rm -f "$TMP_INPLACE"
-        warn "Repair failed for: $(basename "$f") — original untouched"
+        warn "Fix failed for: $(basename "$f") — original untouched"
         [[ $DEBUG -eq 1 ]] && dbg "  ffmpeg stderr" "$(cat "$FFMPEG_LOG")"
         rm -f "$FFMPEG_LOG"
         continue
@@ -344,27 +414,32 @@ if [[ $FLAGGED -gt 0 ]]; then
       fi
       REPAIRED="$REPAIR_DIR/$(basename "$f")"
       FFMPEG_LOG="$(mktemp)"
-      if ffmpeg -nostdin -y -v warning -i "$f" \
-           -c:a libmp3lame -q:a 2 "$REPAIRED" 2>"$FFMPEG_LOG" \
+      if ffmpeg -nostdin -y -v warning "${FIX_ARGS[@]}" \
+           "$REPAIRED" 2>"$FFMPEG_LOG" \
          && [[ -s "$REPAIRED" ]]; then
         MP3_FILES[$idx]="$REPAIRED"   # downstream steps use repaired copy
         rm -f "$FFMPEG_LOG"
-        success "Repaired copy: $(basename "$f")"
+        success "$FIX_VERB copy: $(basename "$f")"
       else
         rm -f "$REPAIRED"
-        warn "Repair failed for: $(basename "$f") — using original"
+        warn "Fix failed for: $(basename "$f") — using original"
         [[ $DEBUG -eq 1 ]] && dbg "  ffmpeg stderr" "$(cat "$FFMPEG_LOG")"
         rm -f "$FFMPEG_LOG"
         continue
       fi
     fi
 
-    # Re-read duration from the repaired file (path differs per branch).
-    NEW_DUR=$(ffprobe -v quiet -print_format json -show_entries format=duration \
-      "$REPAIRED" 2>/dev/null \
-      | python3 -c "import sys,json; print(json.load(sys.stdin)['format']['duration'])" \
-      2>/dev/null || echo "0")
-    DURATION_MS[$idx]=$(python3 -c "print(int(float('${NEW_DUR:-0}') * 1000))")
+    # Re-read duration from the fixed file (path differs per branch). No -f mp3
+    # here: this is also the check that the file now probes as MP3 on its own,
+    # which is what the concat demuxer will require at encode time.
+    NEW_DUR=$(ffprobe -v quiet -show_entries format=duration -of csv=p=0 \
+      "$REPAIRED" 2>/dev/null | head -1 || echo "0")
+    DURATION_MS[$idx]=$(ms_from_seconds "$NEW_DUR")
+
+    if ! ffprobe -v quiet -select_streams a:0 -show_entries stream=codec_type \
+           -of csv=p=0 "$REPAIRED" 2>/dev/null | grep -q audio; then
+      warn "Still no audio stream after fixing: $(basename "$f") — the encode may fail"
+    fi
 
     dbg "  corrected duration_ms" "${DURATION_MS[$idx]}"
     dbg_time "  repair $(basename "$f")" "$FILE_START"
@@ -382,6 +457,34 @@ if [[ $FLAGGED -gt 0 ]]; then
 else
   success "All ${#MP3_FILES[@]} file(s) clean — no repair needed"
 fi
+
+# ─── Duration fallback: measure by decoding ──────────────────────────────────
+# Last resort for a file nothing else could measure: decode it and take
+# ffmpeg's final progress timestamp, which is the true playable length. Costs
+# one decode pass, so it only ever runs for files still at 0 ms.
+measure_duration_ms() {
+  local f="$1" stamp
+  stamp=$(ffmpeg -nostdin -v error -stats -f mp3 -i "$f" -f null - 2>&1 \
+    | tr '\r' '\n' | grep -oE 'time=[0-9]+:[0-9]{2}:[0-9]{2}\.[0-9]+' | tail -1) || true
+  [[ -z "$stamp" ]] && { echo 0; return 0; }
+  python3 -c '
+import sys
+h, m, s = sys.argv[1].split(":")
+print(int((int(h) * 3600 + int(m) * 60 + float(s)) * 1000))
+' "${stamp#time=}"
+}
+
+for idx in "${!MP3_FILES[@]}"; do
+  [[ "${DURATION_MS[$idx]:-0}" -gt 0 ]] && continue
+  f="${MP3_FILES[$idx]}"
+  warn "No duration from ffprobe for $(basename "$f") — measuring by decoding…"
+  DURATION_MS[$idx]="$(measure_duration_ms "$f")"
+  if [[ "${DURATION_MS[$idx]:-0}" -gt 0 ]]; then
+    info "Measured $(( DURATION_MS[idx] / 1000 ))s for $(basename "$f")"
+  else
+    warn "Could not determine a duration for $(basename "$f")"
+  fi
+done
 
 # ─── Helper: unique values for a tag across all files ────────────────────────
 collect_cached_values() {
@@ -516,8 +619,10 @@ if [[ -n "$COVER_FILE" ]]; then
 else
   # Probe the first source MP3 for an embedded attached_pic stream and
   # extract it as-is (no re-encoding).
+  # -f mp3 forced: without it a file whose ID3 payload fools the probe reports a
+  # phantom video stream (vvc/h264), and we would try to extract that as a cover.
   first_mp3="${MP3_FILES[0]}"
-  pic_codec=$(ffprobe -v quiet -select_streams v:0 \
+  pic_codec=$(ffprobe -v quiet -f mp3 -select_streams v:0 \
     -show_entries stream=codec_name -of csv=p=0 "$first_mp3" 2>/dev/null || true)
   if [[ -n "$pic_codec" ]]; then
     case "$pic_codec" in
@@ -526,7 +631,7 @@ else
     esac
     if [[ -n "$cover_ext" ]]; then
       EXTRACTED_COVER="$(mktemp --suffix=".$cover_ext")"
-      if ffmpeg -nostdin -y -v error -i "$first_mp3" \
+      if ffmpeg -nostdin -y -v error -f mp3 -i "$first_mp3" \
            -an -map 0:v:0 -c:v copy "$EXTRACTED_COVER" 2>/dev/null \
          && [[ -s "$EXTRACTED_COVER" ]]; then
         COVER_FILE="$EXTRACTED_COVER"
@@ -574,26 +679,33 @@ for idx in "${!MP3_FILES[@]}"; do
   f="${MP3_FILES[$idx]}"   # may be a repaired copy
 
   dur_ms="${DURATION_MS[$idx]:-0}"
-  if [[ "$dur_ms" -eq 0 ]]; then
-    warn "Duration is 0 for $(basename "$f") — chapter timestamps may be wrong"
-  fi
 
   ch_title="${TAG_CACHE["${idx}:title"]:-}"
   [[ -z "$ch_title" ]] && ch_title="$(basename "${f%.*}")"
 
   dbg "chapter $((idx+1))" "start=${CURRENT_MS}ms  dur=${dur_ms}ms  title='${ch_title}'"
 
-  {
-    echo "[CHAPTER]"
-    echo "TIMEBASE=1/1000"
-    echo "START=$CURRENT_MS"
-    echo "END=$(( CURRENT_MS + dur_ms - 1 ))"
-    echo "title=$(ffmeta_escape "$ch_title")"
-  } >> "$CHAPTER_FILE"
+  # A chapter needs a positive length: with dur_ms 0 the END below would land
+  # one millisecond *before* START, and the ffmetadata demuxer rejects that
+  # outright ("Chapter end time N before start N+1"), failing the whole encode.
+  # The audio is still concatenated — only the chapter mark is dropped.
+  if [[ "$dur_ms" -le 0 ]]; then
+    warn "Unknown duration for $(basename "$f") — no chapter mark for it, and later chapter timestamps will be off"
+  else
+    {
+      echo "[CHAPTER]"
+      echo "TIMEBASE=1/1000"
+      echo "START=$CURRENT_MS"
+      echo "END=$(( CURRENT_MS + dur_ms - 1 ))"
+      echo "title=$(ffmeta_escape "$ch_title")"
+    } >> "$CHAPTER_FILE"
+  fi
 
   printf "file '%s'\n" "${f//\'/\'\\\'\'}" >> "$CONCAT_LIST"
 
-  (( CURRENT_MS += dur_ms ))
+  # Plain assignment, not (( CURRENT_MS += dur_ms )): the arithmetic command
+  # returns status 1 when the result is 0, which set -e would treat as fatal.
+  CURRENT_MS=$(( CURRENT_MS + dur_ms ))
 done
 
 if [[ $DEBUG -eq 1 ]]; then
