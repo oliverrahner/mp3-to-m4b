@@ -8,11 +8,12 @@ with chapter markers, cover art, and audiobook metadata.
 - Concatenates all `.mp3` files in a directory into one `.m4b` (AAC in MP4)
 - One chapter per source file, with chapter titles taken from tags or filenames
 - Interactive metadata resolution when source files disagree on album / artist / etc.
-- Output filename auto-derived from resolved metadata (`<composer> - <album>.m4b`)
-  unless one is given explicitly
+- Output filename defaults to the input directory's name (`<INPUT_DIR_NAME>.m4b`,
+  written next to the input directory) unless one is given explicitly
 - Cover art: uses `cover.{jpg,jpeg,png}` in the input directory if present,
-  otherwise extracts artwork embedded in the first MP3, attached as
-  `attached_pic` (so it shows up in players like Apple Books)
+  otherwise artwork embedded in the first MP3, otherwise a lone image file of
+  any name in the directory — attached as `attached_pic`, so it shows up in
+  players like Apple Books
 - `description.txt` in the input directory is embedded as the audiobook
   description, with multi-line escaping handled correctly
 - Detects malformed MP3s (the ffmpeg "invalid concatenated file" warning) and
@@ -40,16 +41,18 @@ sudo apt install ffmpeg python3
 
 | Option           | Description                                                                 |
 | ---------------- | --------------------------------------------------------------------------- |
+| `-h`, `--help`   | Show usage and exit                                                         |
 | `-d`, `--debug`  | Verbose per-file timing and intermediate data                               |
 | `--fix-inplace`  | Repair malformed MP3s by overwriting the originals (default: temp dir)      |
 | `--stream-copy`  | Skip re-encoding; mux audio as-is. Only works for AAC sources, not MP3      |
+| `--`             | End of options — use for paths that begin with a dash                       |
 | `INPUT_DIR`      | Directory containing `.mp3` files (default: current directory)              |
-| `OUTPUT_FILE`    | Path for the `.m4b` output (default: auto-derived from metadata)            |
+| `OUTPUT_FILE`    | Path for the `.m4b` output (default: `<INPUT_DIR_NAME>.m4b` next to `INPUT_DIR`) |
 
 ### Examples
 
 ```bash
-# Convert the current directory, auto-name the output
+# Convert the current directory → ../<dirname>.m4b
 ./mp3_to_m4b
 
 # Convert a specific audiobook directory
@@ -67,7 +70,16 @@ sudo apt install ffmpeg python3
 Drop these next to your MP3s and the script will pick them up:
 
 - `cover.jpg` / `cover.jpeg` / `cover.png` — embedded as the audiobook cover
+  (`folder`, `front` and `album` are recognised as base names too)
 - `description.txt` — embedded as the `description` / `comment` tag
+
+Cover art is resolved in this order:
+
+1. A conventionally named image (`cover`/`folder`/`front`/`album`).
+2. Artwork embedded in the first MP3.
+3. Exactly one image file of any name in the directory — a lone image is
+   unambiguously the cover. With two or more unconventionally named images the
+   script warns and embeds none rather than guessing.
 
 ## Tests
 
@@ -77,5 +89,10 @@ Drop these next to your MP3s and the script will pick them up:
 ```
 
 The suite covers the happy path, metadata-mismatch resolution, MP3 repair
-(both copy and in-place modes), cover-art discovery and priority, the
-`description.txt` feature, and default output-filename derivation.
+(both copy and in-place modes), cover-art discovery and priority (including
+the sole-image fallback), the `description.txt` feature, default
+output-filename derivation, and argument handling (`--help`, unknown
+options, `--`).
+
+Each test is capped at `TEST_TIMEOUT` seconds (default 180) so a test that
+blocks fails instead of wedging the run.

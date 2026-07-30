@@ -1,21 +1,9 @@
 #!/usr/bin/env bash
 # mp3_to_m4b.sh — Combine all MP3s in a directory into a single M4B audiobook
-# Dependencies: ffmpeg, ffprobe  (apt install ffmpeg)
+# Dependencies: ffmpeg, ffprobe, python3  (apt install ffmpeg python3)
 #
-# Usage:
-#   ./mp3_to_m4b.sh [OPTIONS] [INPUT_DIR] [OUTPUT_FILE]
-#
-# Options:
-#   -d / --debug      Verbose per-file timing and intermediate data
-#   --fix-inplace     Repair malformed MP3s by overwriting the originals.
-#                     Default: repaired copies go to a temp dir; originals
-#                     are left untouched and the temp dir is deleted on exit.
-#   --stream-copy     Skip re-encoding; mux audio as-is into the container.
-#                     Only works for AAC sources — MP3 is rejected by the
-#                     M4B (ipod) muxer.
-#   INPUT_DIR         Directory containing .mp3 files (default: current dir)
-#   OUTPUT_FILE       Path for the .m4b output
-#                     (default: <INPUT_DIR_NAME>.m4b next to INPUT_DIR)
+# Run with --help for usage; the usage() function below is the single source
+# of truth for the option list.
 
 set -euo pipefail
 
@@ -27,6 +15,49 @@ info()    { echo -e "${CYAN}[info]${RESET}  $*"; }
 success() { echo -e "${GREEN}[ok]${RESET}    $*"; }
 warn()    { echo -e "${YELLOW}[warn]${RESET}  $*"; }
 die()     { echo -e "${RED}[error]${RESET} $*" >&2; exit 1; }
+
+# ─── Usage ───────────────────────────────────────────────────────────────────
+usage() {
+  cat <<EOF
+Combine all MP3s in a directory into a single M4B audiobook, with chapters,
+metadata and cover art.
+
+Usage:
+  ${0##*/} [OPTIONS] [INPUT_DIR] [OUTPUT_FILE]
+
+Options:
+  -h, --help       Show this help and exit
+  -d, --debug      Verbose per-file timing and intermediate data
+      --fix-inplace
+                   Repair malformed MP3s by overwriting the originals.
+                   Default: repaired copies go to a temp dir; originals are
+                   left untouched and the temp dir is deleted on exit.
+      --stream-copy
+                   Skip re-encoding; mux audio as-is into the container.
+                   Only works for AAC sources — MP3 is rejected by the
+                   M4B (ipod) muxer.
+      --           End of options; everything after is a positional argument
+                   (use this for paths that begin with a dash)
+
+Arguments:
+  INPUT_DIR        Directory containing .mp3 files (default: current dir)
+  OUTPUT_FILE      Path for the .m4b output
+                   (default: <INPUT_DIR_NAME>.m4b next to INPUT_DIR)
+
+Optional files picked up from INPUT_DIR:
+  cover|folder|front|album.(jpg|jpeg|png)
+                   Embedded as cover art. If absent, artwork embedded in the
+                   first MP3 is used; failing that, a lone jpg/png of any
+                   name in the directory.
+  description.txt  Embedded as the 'description' tag (line breaks preserved).
+
+Examples:
+  ${0##*/}                                  # current dir → ../<dirname>.m4b
+  ${0##*/} "Harry Potter Band 02"           # → "Harry Potter Band 02.m4b"
+  ${0##*/} ./book "Author - Title.m4b"      # explicit output path
+  ${0##*/} --debug --fix-inplace ./book     # verbose, repair originals
+EOF
+}
 
 # ─── Flags ───────────────────────────────────────────────────────────────────
 DEBUG=0
@@ -52,17 +83,40 @@ dbg_time() {
   echo -e "${DIM}[dbg]   ↳ ${label} took ${elapsed_ms} ms${RESET}" >&2
 }
 
+# ─── Filename sanitiser ──────────────────────────────────────────────────────
+# Replaces characters that are either path separators or known to upset
+# macOS Finder / cross-platform tooling. Whitespace and dot trimming are
+# left to the caller.
+sanitize_filename() {
+  local s="$1"
+  s="${s//\//-}"     # / is a path separator
+  s="${s//:/-}"      # : trips up Finder and old HFS+
+  s="${s//$'\n'/ }"  # collapse stray newlines
+  s="${s//$'\r'/ }"
+  printf '%s' "$s"
+}
+
 # ─── Argument parsing ─────────────────────────────────────────────────────────
+# Anything that looks like an option but isn't one is rejected here rather than
+# silently treated as a path — otherwise it would end up as INPUT_DIR and get
+# handed to realpath/ffprobe, producing a confusing error from a tool the user
+# never invoked.
 POS_ARGS=()
-for arg in "$@"; do
-  case "$arg" in
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)      usage; exit 0 ;;
     -d|--debug)     DEBUG=1 ;;
     --stream-copy)  STREAM_COPY=1 ;;
     --fix-inplace)  FIX_INPLACE=1 ;;
-    *)              POS_ARGS+=("$arg") ;;
+    --)             shift; POS_ARGS+=("$@"); break ;;
+    -*)             die "Unknown option: $1  (run '${0##*/} --help' for usage)" ;;
+    *)              POS_ARGS+=("$1") ;;
   esac
+  shift
 done
 set -- "${POS_ARGS[@]+"${POS_ARGS[@]}"}"
+
+[[ $# -le 2 ]] || die "Too many arguments: expected at most INPUT_DIR and OUTPUT_FILE, got $#  (run '${0##*/} --help' for usage)"
 
 [[ $DEBUG -eq 1 ]]       && info "Debug mode ON"
 [[ $FIX_INPLACE -eq 1 ]] && warn "--fix-inplace: malformed MP3s will be overwritten"
@@ -86,13 +140,17 @@ INPUT_DIR="${1:-.}"
 INPUT_DIR="$(realpath "$INPUT_DIR")"
 [[ -d "$INPUT_DIR" ]] || die "Input directory not found: $INPUT_DIR"
 
-# OUTPUT_FILE is intentionally deferred: when the user does NOT pass one,
-# we derive a default from resolved metadata (composer/author − album/title)
-# after the metadata-resolution phase. Computing it up front would force the
-# default to the bare directory name, which is rarely what's wanted.
+# Default output: "<INPUT_DIR_NAME>.m4b" next to INPUT_DIR. The directory name
+# is what the user already chose to call the book, so it beats guessing from
+# per-file tags — and it is known before the interactive metadata phase, so the
+# target path can be reported up front.
 OUTPUT_FILE="${2:-}"
+if [[ -z "$OUTPUT_FILE" ]]; then
+  OUTPUT_FILE="$(dirname "$INPUT_DIR")/$(sanitize_filename "$(basename "$INPUT_DIR")").m4b"
+  info "Output path (auto, from directory name): $OUTPUT_FILE"
+fi
 dbg "INPUT_DIR"   "$INPUT_DIR"
-dbg "OUTPUT_FILE" "${OUTPUT_FILE:-<auto, from metadata>}"
+dbg "OUTPUT_FILE" "$OUTPUT_FILE"
 
 # ─── Unified cleanup trap ─────────────────────────────────────────────────────
 # All temp resources are declared here so the trap sees them regardless of
@@ -340,19 +398,6 @@ collect_cached_values() {
   for s in "${seen[@]+"${seen[@]}"}"; do printf '%s\0' "$s"; done
 }
 
-# ─── Filename sanitiser ──────────────────────────────────────────────────────
-# Replaces characters that are either path separators or known to upset
-# macOS Finder / cross-platform tooling. Whitespace and dot trimming are
-# left to the metadata source — the Python parser already stripped values.
-sanitize_filename() {
-  local s="$1"
-  s="${s//\//-}"     # / is a path separator
-  s="${s//:/-}"      # : trips up Finder and old HFS+
-  s="${s//$'\n'/ }"  # collapse stray newlines
-  s="${s//$'\r'/ }"
-  printf '%s' "$s"
-}
-
 # ─── ffmetadata escaping ──────────────────────────────────────────────────────
 # The ffmetadata format requires backslash-escaping of:  =  ;  #  \
 # Newlines and carriage returns are collapsed to a space.
@@ -399,11 +444,16 @@ pick_value() {
   echo -e "  ${YELLOW}[s]${RESET} Leave this tag empty / skip" >&2
 
   while true; do
-    read -rp "$(echo -e "${CYAN}Your choice for '${tag_label}':${RESET} ")" choice
+    # A failed read means EOF (stdin closed / non-interactive run). Retrying
+    # would spin forever, so treat it as "skip".
+    if ! read -rp "$(echo -e "${CYAN}Your choice for '${tag_label}':${RESET} ")" choice; then
+      warn "No input available — leaving '${tag_label}' empty"
+      echo ""; return
+    fi
     if   [[ "$choice" =~ ^[sS]$ ]]; then
       echo ""; return
     elif [[ "$choice" == "0" ]]; then
-      read -rp "$(echo -e "${CYAN}Enter custom value:${RESET} ")" custom
+      read -rp "$(echo -e "${CYAN}Enter custom value:${RESET} ")" custom || custom=""
       echo "$custom"; return
     elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#options[@]} )); then
       echo "${options[$((choice-1))]}"; return
@@ -438,36 +488,18 @@ for tag in title artist album_artist album date genre comment composer; do
 done
 echo ""
 
-# ─── Derive default OUTPUT_FILE from resolved metadata (if not provided) ─────
-# Pattern: "<author> - <title>.m4b" next to INPUT_DIR.
-#   author:  composer  > album_artist > artist  (audiobooks tag the author
-#            in `composer`; the narrator usually goes in album_artist/artist)
-#   title:   album     > title        > basename(INPUT_DIR)
-# If we have no author candidate at all, fall back to "<title>.m4b".
-if [[ -z "$OUTPUT_FILE" ]]; then
-  AUTHOR="${RESOLVED_TAGS[composer]:-}"
-  [[ -z "$AUTHOR" ]] && AUTHOR="${RESOLVED_TAGS[album_artist]:-}"
-  [[ -z "$AUTHOR" ]] && AUTHOR="${RESOLVED_TAGS[artist]:-}"
-
-  TITLE="${RESOLVED_TAGS[album]:-}"
-  [[ -z "$TITLE" ]] && TITLE="${RESOLVED_TAGS[title]:-}"
-  [[ -z "$TITLE" ]] && TITLE="$(basename "$INPUT_DIR")"
-
-  if [[ -n "$AUTHOR" ]]; then
-    AUTO_NAME="$(sanitize_filename "$AUTHOR") - $(sanitize_filename "$TITLE").m4b"
-  else
-    AUTO_NAME="$(sanitize_filename "$TITLE").m4b"
-  fi
-  OUTPUT_FILE="$(dirname "$INPUT_DIR")/$AUTO_NAME"
-  info "Output path (auto): $OUTPUT_FILE"
-  echo ""
-fi
-
 # ─── Cover art discovery ─────────────────────────────────────────────────────
 # Preference order:
-#   1. A loose image file in INPUT_DIR (cover/folder/front/album .jpg/.png).
+#   1. A conventionally named image in INPUT_DIR (cover/folder/front/album).
 #   2. The cover image embedded as an attached_pic stream in the first MP3.
+#   3. Exactly one image file of any name in INPUT_DIR — with nothing embedded
+#      and no other candidate, a lone image is unambiguously the cover.
+#      Two or more unconventionally named images stay ambiguous: we pick none
+#      rather than guess.
 # Otherwise: no cover (output stays audio-only).
+#
+# Only jpg/jpeg/png are considered: the cover is muxed with -c:v copy, and the
+# MP4 container accepts only mjpeg/png as an attached_pic.
 COVER_FILE=""
 for base in cover Cover COVER folder Folder front Front album Album; do
   for ext in jpg jpeg png JPG JPEG PNG; do
@@ -504,6 +536,21 @@ else
         EXTRACTED_COVER=""
       fi
     fi
+  fi
+
+  # Nothing conventional, nothing embedded: fall back to a lone image file.
+  if [[ -z "$COVER_FILE" ]]; then
+    mapfile -d '' LOOSE_IMAGES < <(find "$INPUT_DIR" -maxdepth 1 -type f \
+      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) -print0 | sort -z)
+    case "${#LOOSE_IMAGES[@]}" in
+      0) ;;
+      1) COVER_FILE="${LOOSE_IMAGES[0]}"
+         info "Using sole image in directory as cover: $(basename "$COVER_FILE")" ;;
+      *) warn "${#LOOSE_IMAGES[@]} images in the directory and none named cover/folder/front/album — no cover embedded"
+         if [[ $DEBUG -eq 1 ]]; then
+           for img in "${LOOSE_IMAGES[@]}"; do dbg "  candidate" "$(basename "$img")"; done
+         fi ;;
+    esac
   fi
 fi
 dbg "cover file" "${COVER_FILE:-<none>}"
